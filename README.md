@@ -16,7 +16,7 @@ Widget personnalisé Grist pour créer des documents avec des variables de champ
 - **Import Word (.docx)** : importez un fichier Word en conservant le formatage
 - **Prévisualisation** : naviguez enregistrement par enregistrement pour voir le document avec les vraies valeurs
 - **Génération PDF** : exportez un PDF pour un enregistrement ou tous les enregistrements
-- **Sauvegarde du modèle** : le modèle est sauvegardé localement par table
+- **Modèles enregistrés dans le document** (v2) : table `PUB_Modeles`, partagée par tous ceux qui ouvrent le document. Les modèles qu'une v1 avait rangés dans le navigateur sont proposés, une fois par document, pour y être recopiés
 - **Bilingue FR/EN** : interface en français et anglais
 
 ### 🆕 Nouvelles fonctionnalités
@@ -80,7 +80,7 @@ Custom Grist widget to create documents with field variables, preview mail merge
 - **Word import (.docx)**: import a Word file preserving formatting
 - **Preview**: navigate record by record to see the document with real values
 - **PDF generation**: export a PDF for one record or all records
-- **Template saving**: template is saved locally per table
+- **Templates saved in the document** (v2): `PUB_Modeles` table, shared by everyone who opens the document. Templates a v1 kept in the browser are offered, once per document, to be copied into it
 - **Bilingual FR/EN**: French and English interface
 
 ### 🆕 New Features

@@ -225,7 +225,7 @@ var currentRecordIndex = 0;
 // Version affichée en pied de page. À incrémenter en même temps que le ?v= de
 // index.html : c'est ce paramètre qui force le navigateur à recharger le script,
 // et la pastille qui permet de vérifier qu'il l'a fait.
-var WIDGET_VERSION = 'v1';
+var WIDGET_VERSION = 'v2';
 function showWidgetVersion() {
   ['widget-version', 'widget-version-titre'].forEach(function (id) {
     var el = document.getElementById(id);
@@ -1626,6 +1626,12 @@ function showLoopEditButton(tableElement, event) {
 
 function initEditor() {
   editorInstance = Jodit.make('#editor-container', {
+    // v2 : Jodit téléchargeait js-beautify et l'éditeur Ace depuis cdnjs.cloudflare.com (mise en forme du HTML, mode
+    // « source ») ; il n'en a pas besoin.
+    beautifyHTML: false,
+    sourceEditor: 'area',
+    sourceEditorCDNUrlsJS: [],
+    beautifyHTMLCDNUrlsJS: [],
     language: currentLang,
     minHeight: 500,
     placeholder: currentLang === 'fr' ? 'Commencez à écrire votre document ici...' : 'Start writing your document here...',
@@ -2435,43 +2441,102 @@ function setEditorHtml(html) {
 
 var currentTemplateName = '';
 
+// v2 : les modèles sont rangés dans le document, table PUB_Modeles (une ligne de clé « templateIndex »,
+// le JSON de tous les modèles ; date et auteur de la dernière modification, l'auteur écrit par Grist lui-même). Les options
+// du widget (grist.widgetApi.setOption) ne sont pas gardées par Grist sans « Enregistrer » dans la configuration du widget,
+// et le localStorage ne vaut que pour un navigateur : un modèle n'était ni partagé ni conservé.
+var T_MODELES = 'PUB_Modeles';
+var CLE_MODELES = 'templateIndex';
+async function retirerPageAuto(tableId) {
+  try {
+    var r = await Promise.all([grist.docApi.fetchTable('_grist_Tables'), grist.docApi.fetchTable('_grist_Views_section'), grist.docApi.fetchTable('_grist_Views')]);
+    var tb = r[0], vs = r[1], vw = r[2], ref = tb.id[tb.tableId.indexOf(tableId)], vues = [];
+    vw.id.forEach(function(vid, i) {
+      if (vw.name[i] !== tableId) return;
+      var secs = vs.id.filter(function(_, j) { return vs.parentId[j] === vid; });
+      if (secs.length && secs.every(function(sid) { return vs.tableRef[vs.id.indexOf(sid)] === ref; })) vues.push(vid);
+    });
+    if (vues.length) await grist.docApi.applyUserActions([['BulkRemoveRecord', '_grist_Views', vues]]);
+  } catch (e) { /* la page reste : sans gravité */ }
+}
+async function assurerTableModeles() {
+  var tables = await grist.docApi.listTables();
+  if (tables.indexOf(T_MODELES) !== -1) return;
+  await grist.docApi.applyUserActions([['AddTable', T_MODELES, [
+    { id: 'Cle', type: 'Text' }, { id: 'Valeur', type: 'Text' }, { id: 'Modifie', type: 'Text' }, { id: 'ModifiePar', type: 'Text' }
+  ]]]);
+  await grist.docApi.applyUserActions([['ModifyColumn', T_MODELES, 'ModifiePar', { isFormula: false, formula: 'user.Name', recalcWhen: 2, recalcDeps: null }]]);
+  await retirerPageAuto(T_MODELES);
+}
+// La ligne des modèles : { id, valeur } ; null si la table ou la ligne n'existe pas encore
+async function lireModelesDuDocument() {
+  var tables = await grist.docApi.listTables();
+  if (tables.indexOf(T_MODELES) === -1) return null;
+  var d = await grist.docApi.fetchTable(T_MODELES);
+  var i = (d.Cle || []).indexOf(CLE_MODELES);
+  if (i < 0) return null;
+  var v = null;
+  try { v = JSON.parse(d.Valeur[i] || 'null'); } catch (e) { v = null; }
+  return { id: d.id[i], valeur: v };
+}
+
 async function getTemplateIndex() {
   // Returns { templates: [ { name: "...", html: "..." }, ... ] }
   try {
-    var idx = await grist.widgetApi.getOption('templateIndex');
-    console.log('getTemplateIndex from Grist:', idx);
-    if (idx && Array.isArray(idx.templates)) return idx;
+    var duDoc = await lireModelesDuDocument();
+    if (duDoc && duDoc.valeur && Array.isArray(duDoc.valeur.templates)) return duDoc.valeur;
   } catch (e) {
-    console.warn('Error getting templateIndex from Grist:', e);
+    console.warn('Error getting templates from the document:', e);
   }
-  // Fallback to localStorage
+  // Reprise : les modèles d'une version antérieure, rangés dans les options du widget (propres à ce document), sont
+  // recopiés dans le document.
   try {
-    var local = localStorage.getItem(TEMPLATE_STORAGE_KEY + 'index');
-    console.log('getTemplateIndex from localStorage:', local);
-    if (local) {
-      var parsed = JSON.parse(local);
-      if (parsed && Array.isArray(parsed.templates)) return parsed;
+    var idx = await grist.widgetApi.getOption('templateIndex');
+    if (idx && Array.isArray(idx.templates) && idx.templates.length) {
+      await saveTemplateIndex(idx, true);
+      return idx;
     }
   } catch (e) {
-    console.warn('Error getting templateIndex from localStorage:', e);
+    console.warn('Error getting templateIndex from Grist options:', e);
   }
-  console.log('getTemplateIndex: returning empty');
+  // Les modèles rangés dans ce navigateur par la v1 : sa clé ne distinguait pas les documents (un modèle pouvait
+  // réapparaître dans un autre). Ils ne sont plus lus d'office : on propose, une seule fois par document, de les
+  // recopier dans celui-ci.
+  var local = null;
+  try { local = JSON.parse(localStorage.getItem(TEMPLATE_STORAGE_KEY + 'index') || 'null'); } catch (e) { local = null; }
+  if (local && Array.isArray(local.templates) && local.templates.length && !propositionEnCours) {
+    var cleProposition = 'grist_doc_template_propose:';
+    try { cleProposition += await grist.docApi.getDocName(); } catch (e) { /* nom illisible : une clé commune */ }
+    var dejaPropose = false;
+    try { dejaPropose = localStorage.getItem(cleProposition) === '1'; } catch (e) { /* stockage refusé */ }
+    if (!dejaPropose) {
+      propositionEnCours = true;
+      try { localStorage.setItem(cleProposition, '1'); } catch (e) { /* stockage refusé */ }
+      var noms = local.templates.map(function(tp) { return '« ' + tp.name + ' »'; }).join(', ');
+      var oui = confirm(currentLang === 'fr'
+        ? local.templates.length + ' modèle(s) trouvé(s) dans ce navigateur, enregistré(s) par la version précédente du widget, peut-être pour un autre document : ' + noms + '.\n\nLes recopier dans CE document, pour que tous ceux qui l\'ouvrent les retrouvent ?'
+        : local.templates.length + ' template(s) found in this browser, saved by the previous version of the widget, possibly for another document: ' + noms + '.\n\nCopy them into THIS document, so that everyone who opens it finds them?');
+      propositionEnCours = false;
+      if (oui) { await saveTemplateIndex(local); return local; }
+    }
+  }
   return { templates: [] };
 }
+var propositionEnCours = false;
 
-async function saveTemplateIndex(index) {
-  console.log('Saving template index:', JSON.stringify(index));
+async function saveTemplateIndex(index, silencieux) {
   try {
-    await grist.widgetApi.setOption('templateIndex', index);
-    console.log('Template index saved to Grist options');
+    await assurerTableModeles();
+    var duDoc = await lireModelesDuDocument();
+    var champs = { Valeur: JSON.stringify(index), Modifie: new Date().toISOString() };
+    if (duDoc) await grist.docApi.applyUserActions([['UpdateRecord', T_MODELES, duDoc.id, champs]]);
+    else { champs.Cle = CLE_MODELES; await grist.docApi.applyUserActions([['AddRecord', T_MODELES, null, champs]]); }
+    return true;
   } catch (e) {
-    console.warn('Could not save template index to Grist:', e);
-  }
-  try {
-    localStorage.setItem(TEMPLATE_STORAGE_KEY + 'index', JSON.stringify(index));
-    console.log('Template index saved to localStorage');
-  } catch (e) {
-    console.warn('Could not save to localStorage:', e);
+    // un lecteur du document ne peut rien enregistrer : on le lui dit
+    console.warn('Could not save templates to the document:', e);
+    if (!silencieux && typeof showToast === 'function') showToast(currentLang === 'fr' ? 'Modèle non enregistré dans le document (lecture seule ?) : ' + e.message : 'Template not saved in the document (read-only?): ' + e.message, 'error');
+    return false;
   }
 }
 
@@ -2596,9 +2661,6 @@ async function loadSavedTemplate() {
     try {
       legacyHtml = await grist.widgetApi.getOption('template_' + selectedTable);
     } catch (e) {}
-    if (!legacyHtml) {
-      try { legacyHtml = localStorage.getItem(TEMPLATE_STORAGE_KEY + selectedTable); } catch (e) {}
-    }
     // Also try old per-table index format
     if (!legacyHtml) {
       try {
@@ -4489,7 +4551,8 @@ async function renderHtmlToPdfPages(html, pdf, pageWidth, pageHeight, pageSize) 
         
         try {
           // Try to fetch the image and convert to data URL
-          var response = await fetch(originalSrc, { mode: 'cors', credentials: 'include' });
+          // (v2 : sans les cookies de l'utilisateur, l'adresse de l'image étant choisie dans le modèle ou les données)
+          var response = await fetch(originalSrc, { mode: 'cors', credentials: 'omit' });
           if (response.ok) {
             var blob = await response.blob();
             var dataUrl = await new Promise(function(resolve) {
